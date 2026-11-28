@@ -29,7 +29,14 @@ set -uo pipefail
 ROOT=${0:A:h}
 [ -f "$ROOT/.env" ] && source "$ROOT/.env"   # your OpenRouter key etc.
 # One key covers everything: let mcp-scanner reuse your OpenRouter key if you didn't set its own.
-: "${MCP_SCANNER_LLM_API_KEY:=${OPENROUTER_API_KEY:-}}"; export MCP_SCANNER_LLM_API_KEY
+# AI provider: abliteration.ai (OpenAI-compatible) if its key is set, else OpenRouter.
+if [ -n "${ABLITERATION_API_KEY:-}" ]; then
+  : "${AI_API_KEY:=$ABLITERATION_API_KEY}"; : "${AI_BASE_URL:=https://api.abliteration.ai/v1}"; : "${AI_MODEL:=abliterated-model}"
+elif [ -n "${OPENROUTER_API_KEY:-}" ]; then
+  : "${AI_API_KEY:=$OPENROUTER_API_KEY}"; : "${AI_BASE_URL:=https://openrouter.ai/api/v1}"; : "${AI_MODEL:=anthropic/claude-sonnet-4.5}"
+fi
+export AI_API_KEY="${AI_API_KEY:-}" AI_BASE_URL="${AI_BASE_URL:-}" AI_MODEL="${AI_MODEL:-}"
+: "${MCP_SCANNER_LLM_API_KEY:=${AI_API_KEY:-}}"; export MCP_SCANNER_LLM_API_KEY
 
 have(){ command -v "$1" >/dev/null 2>&1; }
 
@@ -72,8 +79,8 @@ doctor(){
     if have "$t"; then print -P "  %F{green}ok%f  $t — $d"
     else print -P "  %F{yellow}--%f  $t — $d (phase skips)"; fi
   done
-  if [ -n "${OPENROUTER_API_KEY:-}" ]; then print -P "  %F{green}ok%f  OPENROUTER_API_KEY set — AI features on"
-  else print -P "  %F{yellow}--%f  OPENROUTER_API_KEY unset — AI features off (free phases still run)"; fi
+  if [ -n "${AI_API_KEY:-}" ]; then print -P "  %F{green}ok%f  AI key set ($AI_BASE_URL, $AI_MODEL) — AI features on"
+  else print -P "  %F{yellow}--%f  no ABLITERATION_API_KEY / OPENROUTER_API_KEY — AI features off (free phases still run)"; fi
 }
 
 case "${1:-}" in
@@ -149,7 +156,7 @@ SKDIR="$ROOT/skills"
 if ! want skills; then echo "skip (deselected)" | tee "$SKOUT"
 elif [ -f "$SKDIR/scan.py" ]; then
   # --llm adds the intent read only when a key is present; deterministic otherwise.
-  if [ -n "${OPENROUTER_API_KEY:-}" ]; then
+  if [ -n "${AI_API_KEY:-}" ]; then
     python3 "$SKDIR/scan.py" "$REPO" --llm > "$SKOUT" 2>&1
   else
     python3 "$SKDIR/scan.py" "$REPO" > "$SKOUT" 2>&1

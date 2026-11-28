@@ -82,3 +82,12 @@ something you don't own is illegal and not supported.
 
 MIT — the engine is free and open. (A hosted dashboard / team platform, if one ships, is a separate
 product.) See [LICENSE](LICENSE).
+
+## Site scans from Monday
+
+`site/scan.py <url>` runs a light, non-intrusive check of a live site (HTTPS/TLS, security headers,
+version leaks, cookie flags, exposed files like `.env` or `.git`, WordPress user listing, rate-limited
+nuclei exposure/misconfig templates) and has the AI write a plain summary. `monday/runner.py --watch 60`
+watches a Monday board: set a row to **Run scan** with **Authorized** ticked and the score, grade,
+report file and summary are written back to that row. AI defaults to abliteration.ai
+(`ABLITERATION_API_KEY`), falling back to OpenRouter.
