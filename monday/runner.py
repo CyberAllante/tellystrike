@@ -6,14 +6,22 @@ Score, Grade, Issues, Last scanned, the REPORT.md file and an update with the AI
 Rows without Authorized ticked are refused ("Not authorized").
 
     python3 monday/runner.py --once        # handle queued rows, then exit
-    python3 monday/runner.py --watch 60    # poll every 60s (what launchd runs)
+    python3 monday/runner.py --serve       # webhook server (what Railway runs). Nothing polls Monday.
+
+--serve: Monday calls POST /hook/<HOOK_SECRET> when a row's Status changes (a change_specific_column_value
+webhook on the Status column, created on start). "Run scan" starts a scan within seconds, one scan at a time.
+Weekly / Monthly rescans: an internal clock reads the board once a day at RESCAN_HOUR (US Eastern).
+While idle the server makes no Monday calls.
 
 Env (read from ~/.claude/.secrets/tellystrike.env, then ./.env):
     MONDAY_TOKEN            Monday API token (Bobbys Brand account)
     ABLITERATION_API_KEY    AI summary key
     SCAN_BOARD_ID           default 18441790676 (Security Scans)
+    HOOK_SECRET, PUBLIC_URL --serve only: secret in the webhook path, and this server's https address
+    PORT, RESCAN_HOUR       --serve only: default 8080, and 8 (8am ET)
 """
-import json, os, subprocess, sys, time, urllib.request
+import hmac, json, os, queue, subprocess, sys, threading, time, urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import date, datetime
 try:
     from zoneinfo import ZoneInfo
@@ -43,7 +51,9 @@ def load_env():
 load_env()
 TOKEN = os.environ.get("MONDAY_TOKEN", "")
 BOARD = int(os.environ.get("SCAN_BOARD_ID", "18441790676"))
-API = "https://api.monday.com/v2"
+API = os.environ.get("MONDAY_API_URL", "https://api.monday.com/v2")
+STATUS_COL, TRIGGER = "scan_status", "Run scan"
+COL_IDS = '["site_url","authorized","scan_status","scan_score","rescan","last_scanned","last_findings"]'
 
 
 def gql(query, variables=None):
@@ -73,41 +83,64 @@ def upload_file(item_id, path):
                     "-F", f"f=@{path};type=text/markdown"], capture_output=True, timeout=60)
 
 
+def parse(it, forced=False):
+    """A board row -> a scan job, or None when the row is not waiting. forced: the webhook already said Run scan."""
+    cv = {c["id"]: c for c in it["column_values"]}
+    status = cv.get("scan_status", {}).get("text") or ""
+    due = False
+    days = RESCAN_DAYS.get(cv.get("rescan", {}).get("text") or "")
+    last = (cv.get("last_scanned", {}).get("text") or "")[:10]
+    if days and status in ("Done", "Idle", ""):
+        try:
+            due = (today() - date.fromisoformat(last)).days >= days
+        except ValueError:
+            due = False
+    if forced and status != TRIGGER:
+        return None  # changed again before we got to it
+    if not (status == TRIGGER or due):
+        return None
+    url = ""
+    try:
+        url = json.loads(cv["site_url"]["value"] or "{}").get("url", "")
+    except Exception:
+        url = cv.get("site_url", {}).get("text", "")
+    auth = '"checked":true' in (cv.get("authorized", {}).get("value") or "").replace(" ", "") \
+        or (cv.get("authorized", {}).get("text") or "").lower() in ("v", "true")
+    if due and status != TRIGGER and not (auth and url.strip()):
+        return None
+    prev = []
+    try:
+        prev = json.loads(cv.get("last_findings", {}).get("text") or "[]")
+    except Exception:
+        prev = None
+    return {"id": it["id"], "name": it["name"], "url": url.strip(), "authorized": auth,
+            "prev_score": (cv.get("scan_score", {}).get("text") or "").strip(),
+            "prev_findings": prev if isinstance(prev, list) else None,
+            "has_prev": bool((cv.get("last_findings", {}).get("text") or "").strip()) and isinstance(prev, list)}
+
+
 def queued():
+    """One read of the whole board: rows set to Run scan plus rows whose rescan is due."""
     d = gql("query($b:[ID!]){boards(ids:$b){items_page(limit:100){items{id name column_values(ids:"
-            "[\"site_url\",\"authorized\",\"scan_status\",\"scan_score\",\"rescan\",\"last_scanned\",\"last_findings\"]){id text value}}}}}", {"b": [BOARD]})
-    out = []
-    for it in d["boards"][0]["items_page"]["items"]:
-        cv = {c["id"]: c for c in it["column_values"]}
-        status = cv.get("scan_status", {}).get("text") or ""
-        due = False
-        days = RESCAN_DAYS.get(cv.get("rescan", {}).get("text") or "")
-        last = (cv.get("last_scanned", {}).get("text") or "")[:10]
-        if days and status in ("Done", "Idle", ""):
-            try:
-                due = (today() - date.fromisoformat(last)).days >= days
-            except ValueError:
-                due = False
-        if status == "Run scan" or due:
-            url = ""
-            try:
-                url = json.loads(cv["site_url"]["value"] or "{}").get("url", "")
-            except Exception:
-                url = cv.get("site_url", {}).get("text", "")
-            auth = '"checked":true' in (cv.get("authorized", {}).get("value") or "").replace(" ", "") \
-                or (cv.get("authorized", {}).get("text") or "").lower() in ("v", "true")
-            if due and status != "Run scan" and not (auth and url.strip()):
-                continue
-            prev = []
-            try:
-                prev = json.loads(cv.get("last_findings", {}).get("text") or "[]")
-            except Exception:
-                prev = None
-            out.append({"id": it["id"], "name": it["name"], "url": url.strip(), "authorized": auth,
-                        "prev_score": (cv.get("scan_score", {}).get("text") or "").strip(),
-                        "prev_findings": prev if isinstance(prev, list) else None,
-                        "has_prev": bool((cv.get("last_findings", {}).get("text") or "").strip()) and isinstance(prev, list)})
-    return out
+            + COL_IDS + "){id text value}}}}}", {"b": [BOARD]})
+    return [j for j in (parse(it) for it in d["boards"][0]["items_page"]["items"]) if j]
+
+
+def one(item_id):
+    """One read of one row, for a webhook event."""
+    d = gql("query($i:[ID!]){items(ids:$i){id name column_values(ids:" + COL_IDS + "){id text value}}}", {"i": [str(item_id)]})
+    return parse(d["items"][0], forced=True) if d.get("items") else None
+
+
+def ensure_webhook(url):
+    """One Status-column webhook on the board pointing at this server. Returns its id."""
+    d = gql("query($b:ID!){webhooks(board_id:$b){id event config}}", {"b": BOARD})
+    for w in d.get("webhooks") or []:
+        if w.get("event") == "change_specific_column_value" and STATUS_COL in (w.get("config") or ""):
+            return w["id"]  # the only status webhook we ever create on this board
+    d = gql("mutation($b:ID!,$u:String!,$c:JSON){create_webhook(board_id:$b,url:$u,event:change_specific_column_value,"
+            "config:$c){id}}", {"b": BOARD, "u": url, "c": json.dumps({"columnId": STATUS_COL})})
+    return d["create_webhook"]["id"]
 
 
 def esc(s):
@@ -175,31 +208,180 @@ def handle(item):
     post_update(iid, html)
 
 
+def run_one(item):
+    print(time.strftime("%H:%M:%S"), "scan", item["id"], item["url"], flush=True)
+    try:
+        handle(item)
+    except Exception as e:
+        print("error", item["id"], e, flush=True)
+        try:
+            set_cols(item["id"], {"scan_status": {"label": "Failed"}})
+            post_update(item["id"], "TellyStrike error: " + esc(str(e)[:400]))
+        except Exception:
+            pass
+
+
 def tick():
     for item in queued():
-        print(time.strftime("%H:%M:%S"), "scan", item["id"], item["url"], flush=True)
+        run_one(item)
+
+
+# ---- webhook server (--serve) ----
+Q = queue.Queue()
+PENDING = set()   # item ids queued or being scanned
+RECENT = {}       # item id -> time of the last accepted event, to drop repeat deliveries
+LOCK = threading.Lock()
+STATE = {"webhook": None, "error": "", "last": [], "sweep_day": ""}
+SETUP_RETRY = 15 * 60
+
+
+def note(text, error=False):
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), text, flush=True)
+    with LOCK:
+        STATE["last"] = ([time.strftime("%m-%d %H:%M ") + text] + STATE["last"])[:15]
+        STATE["error"] = text if error else ""
+
+
+def enqueue(kind, item_id=None):
+    if item_id is not None:
+        with LOCK:
+            if item_id in PENDING:
+                return False
+            PENDING.add(item_id)
+    Q.put((kind, item_id))
+    return True
+
+
+def worker(hook_url):
+    """The only thread that talks to Monday or scans. One job at a time."""
+    while True:
+        kind, item_id = Q.get()
         try:
-            handle(item)
+            if kind == "setup":
+                STATE["webhook"] = ensure_webhook(hook_url)
+                note("webhook ready (%s)" % STATE["webhook"])
+                enqueue("sweep")  # rows set to Run scan while the server was down
+            elif kind == "sweep":
+                jobs = queued()
+                note("board read: %d waiting" % len(jobs))
+                for j in jobs:
+                    run_one(j)
+            elif kind == "item":
+                j = one(item_id)
+                if j:
+                    run_one(j)
+                    note("scan finished for row %s" % item_id)
+                else:
+                    note("row %s is no longer set to %s, skipped" % (item_id, TRIGGER))
         except Exception as e:
-            print("error", item["id"], e, flush=True)
-            try:
-                set_cols(item["id"], {"scan_status": {"label": "Failed"}})
-                post_update(item["id"], "TellyStrike error: " + esc(str(e)[:400]))
-            except Exception:
-                pass
+            note("%s failed: %s" % (kind, str(e)[:300]), error=True)
+        finally:
+            if item_id is not None:
+                with LOCK:
+                    PENDING.discard(item_id)
+            Q.task_done()
+
+
+def clock(hook_url):
+    """Ticks every 30 seconds and never calls Monday itself. It only queues work."""
+    hour = int(os.environ.get("RESCAN_HOUR", "8"))
+    setup_at = 0
+    while True:
+        now = time.time()
+        if hook_url and not STATE["webhook"]:
+            if now >= setup_at:
+                setup_at = now + SETUP_RETRY
+                enqueue("setup")
+        else:
+            et = datetime.now(ET) if ET else datetime.now()
+            day = et.date().isoformat()
+            if not STATE["sweep_day"]:
+                STATE["sweep_day"] = day if et.hour >= hour else "before"  # the start-up sweep covers today
+            elif et.hour >= hour and STATE["sweep_day"] != day:
+                STATE["sweep_day"] = day
+                enqueue("sweep")  # the one daily board read, for Weekly / Monthly rescans
+        time.sleep(30)
+
+
+def on_event(ev):
+    if str(ev.get("boardId", "")) != str(BOARD):
+        return "ignored: other board"
+    if ev.get("columnId") != STATUS_COL:
+        return "ignored: other column"
+    label = (((ev.get("value") or {}).get("label")) or {}).get("text", "")
+    if label != TRIGGER:
+        return 'ignored: status "%s"' % label
+    item = str(ev.get("pulseId") or ev.get("itemId") or "")
+    if not item:
+        return "ignored: no row id"
+    now = time.time()
+    with LOCK:
+        if now - RECENT.get(item, 0) < 60:
+            return "ignored: duplicate"
+        RECENT[item] = now
+    return ("queued row %s" % item) if enqueue("item", item) else "ignored: already queued"
+
+
+class Hook(BaseHTTPRequestHandler):
+    secret = ""
+
+    def log_message(self, *a):
+        pass
+
+    def _send(self, code, body):
+        data = json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if self.path.rstrip("/") in ("", "/health"):
+            with LOCK:
+                return self._send(200, {"ok": True, "webhook": bool(STATE["webhook"]), "queue": Q.qsize(),
+                                        "busy": len(PENDING), "error": STATE["error"], "last": STATE["last"]})
+        self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        parts = [p for p in self.path.split("?")[0].split("/") if p]
+        if not (len(parts) == 2 and parts[0] == "hook" and self.secret and hmac.compare_digest(parts[1], self.secret)):
+            return self._send(404, {"error": "not found"})
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(n) or b"{}") if n else {}
+        except Exception:
+            return self._send(400, {"error": "bad json"})
+        if "challenge" in body:  # Monday checks the address when the webhook is created
+            return self._send(200, {"challenge": body["challenge"]})
+        result = on_event(body.get("event") or {})
+        print(time.strftime("%Y-%m-%d %H:%M:%S"), "webhook:", result, flush=True)
+        self._send(200, {"ok": True, "result": result})
+
+
+def serve():
+    secret = os.environ.get("HOOK_SECRET", "")
+    if not secret:
+        sys.exit("HOOK_SECRET is not set")
+    public = os.environ.get("PUBLIC_URL", "").rstrip("/")
+    if public and not public.startswith("http"):
+        public = "https://" + public
+    hook_url = "%s/hook/%s" % (public, secret) if public else ""
+    Hook.secret = secret
+    threading.Thread(target=worker, args=(hook_url,), daemon=True).start()
+    threading.Thread(target=clock, args=(hook_url,), daemon=True).start()
+    port = int(os.environ.get("PORT", "8080"))
+    print("listening on", port, "| public url:", public or "(none, webhook not created)", flush=True)
+    ThreadingHTTPServer(("0.0.0.0", port), Hook).serve_forever()
 
 
 def main():
     if not TOKEN:
         sys.exit("MONDAY_TOKEN missing: add it to ~/.claude/.secrets/tellystrike.env")
-    if "--watch" in sys.argv:
-        every = int(sys.argv[sys.argv.index("--watch") + 1])
-        while True:
-            try:
-                tick()
-            except Exception as e:
-                print("poll error", e, flush=True)
-            time.sleep(every)
+    if "--serve" in sys.argv:
+        serve()
+    elif "--watch" in sys.argv:
+        sys.exit("--watch was removed: it read the board every minute and used up Monday's daily API limit. Use --serve.")
     else:
         tick()
 

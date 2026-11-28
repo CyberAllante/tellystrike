@@ -8,4 +8,4 @@ WORKDIR /app
 COPY site site
 COPY monday monday
 ENV PYTHONUNBUFFERED=1
-CMD ["python3", "monday/runner.py", "--watch", "60"]
+CMD ["python3", "monday/runner.py", "--serve"]
