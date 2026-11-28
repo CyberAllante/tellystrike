@@ -14,7 +14,18 @@ Env (read from ~/.claude/.secrets/tellystrike.env, then ./.env):
     SCAN_BOARD_ID           default 18441790676 (Security Scans)
 """
 import json, os, subprocess, sys, time, urllib.request
-from datetime import date
+from datetime import date, datetime
+try:
+    from zoneinfo import ZoneInfo
+    ET = ZoneInfo("America/New_York")
+except Exception:
+    ET = None
+
+RESCAN_DAYS = {"Weekly": 7, "Monthly": 30}
+
+
+def today():
+    return datetime.now(ET).date() if ET else date.today()
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -64,11 +75,20 @@ def upload_file(item_id, path):
 
 def queued():
     d = gql("query($b:[ID!]){boards(ids:$b){items_page(limit:100){items{id name column_values(ids:"
-            "[\"site_url\",\"authorized\",\"scan_status\",\"client_name\"]){id text value}}}}}", {"b": [BOARD]})
+            "[\"site_url\",\"authorized\",\"scan_status\",\"scan_score\",\"rescan\",\"last_scanned\",\"last_findings\"]){id text value}}}}}", {"b": [BOARD]})
     out = []
     for it in d["boards"][0]["items_page"]["items"]:
         cv = {c["id"]: c for c in it["column_values"]}
-        if (cv.get("scan_status", {}).get("text") or "") == "Run scan":
+        status = cv.get("scan_status", {}).get("text") or ""
+        due = False
+        days = RESCAN_DAYS.get(cv.get("rescan", {}).get("text") or "")
+        last = (cv.get("last_scanned", {}).get("text") or "")[:10]
+        if days and status in ("Done", "Idle", ""):
+            try:
+                due = (today() - date.fromisoformat(last)).days >= days
+            except ValueError:
+                due = False
+        if status == "Run scan" or due:
             url = ""
             try:
                 url = json.loads(cv["site_url"]["value"] or "{}").get("url", "")
@@ -76,7 +96,17 @@ def queued():
                 url = cv.get("site_url", {}).get("text", "")
             auth = '"checked":true' in (cv.get("authorized", {}).get("value") or "").replace(" ", "") \
                 or (cv.get("authorized", {}).get("text") or "").lower() in ("v", "true")
-            out.append({"id": it["id"], "name": it["name"], "url": url.strip(), "authorized": auth})
+            if due and status != "Run scan" and not (auth and url.strip()):
+                continue
+            prev = []
+            try:
+                prev = json.loads(cv.get("last_findings", {}).get("text") or "[]")
+            except Exception:
+                prev = None
+            out.append({"id": it["id"], "name": it["name"], "url": url.strip(), "authorized": auth,
+                        "prev_score": (cv.get("scan_score", {}).get("text") or "").strip(),
+                        "prev_findings": prev if isinstance(prev, list) else None,
+                        "has_prev": bool((cv.get("last_findings", {}).get("text") or "").strip()) and isinstance(prev, list)})
     return out
 
 
@@ -106,17 +136,36 @@ def handle(item):
         return
     res = json.load(open(rpath))
     if res.get("error"):
-        set_cols(iid, {"scan_status": {"label": "Failed"}, "last_scanned": {"date": str(date.today())}})
+        set_cols(iid, {"scan_status": {"label": "Failed"}, "last_scanned": {"date": str(today())}})
         post_update(iid, "TellyStrike: " + esc(res["error"]))
         return
     c = res["counts"]
     issues = f"{c['critical']} critical, {c['high']} high, {c['medium']} medium, {c['low']} low"
-    set_cols(iid, {"scan_status": {"label": "Done"}, "scan_score": str(res["score"]),
-                   "scan_grade": {"label": res["grade"]}, "scan_issues": issues,
-                   "last_scanned": {"date": str(date.today())}})
+    now_titles = sorted({f["title"] for f in res["findings"] if f["severity"] != "info"})
+    cols = {"scan_status": {"label": "Done"}, "scan_score": str(res["score"]),
+            "scan_grade": {"label": res["grade"]}, "scan_issues": issues,
+            "last_scanned": {"date": str(today())}, "last_findings": {"text": json.dumps(now_titles)}}
+    change = ""
+    if item.get("has_prev"):
+        before = set(item["prev_findings"])
+        fixed, new = sorted(before - set(now_titles)), sorted(set(now_titles) - before)
+        still = len(before & set(now_titles))
+        ps = item.get("prev_score") or "?"
+        cols["prev_score"] = item.get("prev_score") or ""
+        change = (f"<b>Since the last scan:</b> score {esc(ps)} to {res['score']}, "
+                  f"{len(fixed)} fixed, {len(new)} new, {still} still open<br>")
+        if fixed:
+            change += "Fixed: " + esc("; ".join(fixed)) + "<br>"
+        if new:
+            change += "New: " + esc("; ".join(new)) + "<br>"
+        change += "<br>"
+        issues_txt = f"{issues}. {len(fixed)} fixed, {len(new)} new since last scan"
+        cols["scan_issues"] = issues_txt
+    set_cols(iid, cols)
     upload_file(iid, os.path.join(outdir, "REPORT.md"))
     top = [f for f in res["findings"] if f["severity"] != "info"][:10]
     html = (f"<b>TellyStrike scan: {esc(res['target'])}</b><br>Score <b>{res['score']}/100</b> ({res['grade']}), {issues}<br><br>")
+    html += change
     if res.get("ai_summary"):
         html += esc(res["ai_summary"]).replace("\n", "<br>") + "<br><br>"
     if top:
