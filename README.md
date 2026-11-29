@@ -89,5 +89,7 @@ product.) See [LICENSE](LICENSE).
 version leaks, cookie flags, exposed files like `.env` or `.git`, WordPress user listing, rate-limited
 nuclei exposure/misconfig templates) and has the AI write a plain summary. `monday/runner.py --serve`
 runs a small webhook server for a Monday board (Monday calls it when a Status changes, nothing polls): set a row to **Run scan** with **Authorized** ticked and the score, grade,
-report file and summary are written back to that row. AI defaults to abliteration.ai
+report file and summary are written back to that row. Status **Deep scan** runs that scan first, then queues the heavy tools
+(nmap, nuclei, ffuf, nikto through HexStrike). Those run on a local Mac with `monday/deep_worker.py`,
+which asks the runner for jobs and posts findings back; the runner writes them to the row. AI defaults to abliteration.ai
 (`ABLITERATION_API_KEY`), falling back to OpenRouter.

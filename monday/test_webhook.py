@@ -12,19 +12,19 @@ from fake_monday import FakeMonday, wait_for
 fake = FakeMonday(board_id="77").start()
 s = socket.socket(); s.bind(("127.0.0.1", 0)); PORT = s.getsockname()[1]; s.close()
 os.environ.update(MONDAY_API_URL=fake.url, MONDAY_TOKEN="fake", SCAN_BOARD_ID="77", HOOK_SECRET="s3cret",
-                  PUBLIC_URL="http://127.0.0.1:%d" % PORT, PORT=str(PORT), RESCAN_HOUR="25")  # hour 25 = no daily read in the test
+                  PUBLIC_URL="http://127.0.0.1:%d" % PORT, PORT=str(PORT), RESCAN_HOUR="25", WORKER_TOKEN="wtok")  # hour 25 = no daily read in the test
 import runner
 
 SCANS = []
 real_handle = runner.handle
 
 
-def handle(item):  # the authorized path would run a real scan: record it instead
+def handle(item, done_label="Done"):  # the authorized path would run a real scan: record it instead
     if item["url"] and item["authorized"]:
         SCANS.append(item["id"]); time.sleep(1.5)
-        runner.set_cols(item["id"], {"scan_status": {"label": "Done"}})
-        return
-    real_handle(item)
+        runner.set_cols(item["id"], {"scan_status": {"label": done_label}})
+        return True
+    return real_handle(item, done_label)
 
 
 runner.handle = handle
@@ -83,6 +83,43 @@ runner.enqueue("sweep")  # what the daily clock queues
 check("daily read rescans a due row", wait_for(lambda: SCANS.count("102") == 2))
 time.sleep(2)
 check("daily read cost 1 call plus the scan's write", fake.calls - before == 2)
+
+# ---- deep scan: the normal scan here, then a job the Mac picks up ----
+def worker_call(path, body=None, token="wtok"):
+    req = urllib.request.Request("http://127.0.0.1:%d%s" % (PORT, path), data=json.dumps(body).encode() if body is not None else None,
+                                 headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return r.status, json.load(r)
+    except urllib.error.HTTPError as e:
+        return e.code, {}
+
+
+import urllib.error
+check("worker endpoint refuses a wrong token", worker_call("/deep/next", token="nope")[0] == 404)
+check("no deep job while none is queued", worker_call("/deep/next")[1] == {"job": None})
+fake.human_sets("101", "scan_status", "Deep scan")
+check("deep scan on a row without Authorized is refused", wait_for(lambda: fake.status("101", "scan_status") == "Not authorized"))
+check("and queues nothing for the Mac", worker_call("/deep/next")[1] == {"job": None})
+fake.human_sets("103", "scan_status", "Deep scan")
+check("authorized row: normal scan runs, then waits for the Mac", wait_for(lambda: fake.status("103", "scan_status") == "Deep scanning"))
+time.sleep(0.5)
+idle = fake.calls
+code, got = worker_call("/deep/next")
+check("the Mac gets the job", (got.get("job") or {}).get("id") == "103" and got["job"]["url"] == "https://example.com")
+check("a job is handed out once", worker_call("/deep/next")[1] == {"job": None})
+check("handing out a job costs zero Monday calls", fake.calls == idle)
+runner.sys.modules.pop("scan", None)
+code, _ = worker_call("/deep/103", {"ok": True, "tools": {"nmap": "ok"}, "report_md": "# report",
+                                    "findings": [{"severity": "high", "title": "Redis is open to the internet (port 6379)", "detail": "redis 7", "fix": "close it"}]})
+check("results are written to the row and it goes Done", code == 200 and wait_for(lambda: fake.status("103", "scan_status") == "Done")
+      and any("Deep scan (HexStrike)" in u and "Redis is open" in u for u in fake.items["103"]["updates"]))
+check("results for an unknown row are refused", worker_call("/deep/999", {"ok": True})[0] == 404)
+fake.human_sets("102", "scan_status", "Deep scan")
+wait_for(lambda: fake.status("102", "scan_status") == "Deep scanning")
+runner.DEEP_JOBS["102"]["created"] -= runner.DEEP_WAIT_S + 5
+check("a job the Mac never picks up fails with a plain note", wait_for(lambda: fake.status("102", "scan_status") == "Failed", 45)
+      and any("Mac was not on" in u for u in fake.items["102"]["updates"]))
 
 print("\nALL PASS" if ok else "\nFAILED")
 sys.exit(0 if ok else 1)
